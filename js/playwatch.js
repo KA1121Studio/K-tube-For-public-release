@@ -1,4 +1,4 @@
-// js/playwatch.js
+// js/playwatch.js https://k-tube-api-v6.opik.net/api/stream?videoId=RkcI7ase0H0
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode") || "default";
