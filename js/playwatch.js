@@ -1,4 +1,4 @@
-// js/playwatch.js https://k-tube-api-v6.opik.net/api/stream?videoId=RkcI7ase0H0
+// js/playwatch.js 
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode") || "default";
@@ -117,6 +117,7 @@ let _apiListCache = null;
 // 追加：新規API（既存と同時スタート用）
 const EXTRA_API_BASES = [
   "http://k-tube-api-v5.opik.net:8080",
+  "https://k-tube-api-v6.opik.net",
 ];
 
 async function getApiList() {
@@ -129,8 +130,7 @@ async function getApiList() {
   try {
     const cached = sessionStorage.getItem('ktube_api_list');
     if (cached) {
-      _apiListCache = mergeExtra(JSON.parse(cached));  //  キャッシュにもマージ適用
-      // マージ結果を書き戻しておくと次回も整合する
+      _apiListCache = mergeExtra(JSON.parse(cached));
       try { sessionStorage.setItem('ktube_api_list', JSON.stringify(_apiListCache)); } catch (e) {}
       return _apiListCache;
     }
@@ -140,7 +140,7 @@ async function getApiList() {
     const res = await fetch('/API.json');
     if (!res.ok) throw new Error('API.json の読み込みに失敗');
     const list = await res.json();
-    _apiListCache = mergeExtra(list);  //  共通化
+    _apiListCache = mergeExtra(list);
     try { sessionStorage.setItem('ktube_api_list', JSON.stringify(_apiListCache)); } catch (e) {}
     return _apiListCache;
   } catch (err) {
@@ -151,12 +151,64 @@ async function getApiList() {
   }
 }
 
-// ==================== 新APIレスポンス → 既存形式へ正規化 ====================
+// ==================== APIレスポンス → 既存形式へ正規化 ====================
 function normalizeExtractResponse(data, baseUrl) {
   // すでに formatStreams / adaptiveFormats を持つならそのまま
   if (data && (data.formatStreams || data.adaptiveFormats)) return data;
 
-  // {platform, links:[{text, href}]} 形式を変換
+  // ── v6 形式: { best:{videoUrl,audioUrl}, videos:[...], audios:[...] } ──
+  if (data && data.best && (data.best.videoUrl || data.best.audioUrl)) {
+    const adaptiveFormats = [];
+    const seen = new Set();
+
+    // best の video/audio を高画質候補として先頭に
+    if (data.best.videoUrl) {
+      adaptiveFormats.push({
+        url: data.best.videoUrl,
+        type: 'video/webm',
+        qualityLabel: '1080p',
+      });
+      seen.add(data.best.videoUrl);
+    }
+    if (data.best.audioUrl) {
+      adaptiveFormats.push({
+        url: data.best.audioUrl,
+        type: 'audio/mp4',
+      });
+      seen.add(data.best.audioUrl);
+    }
+
+    // videos[] を追加
+    for (const v of (data.videos || [])) {
+      if (v?.url && !seen.has(v.url)) {
+        seen.add(v.url);
+        adaptiveFormats.push({
+          url: v.url,
+          type: `video/${v.format || 'webm'}`,
+          qualityLabel: v.quality,
+        });
+      }
+    }
+    // audios[] を追加
+    for (const a of (data.audios || [])) {
+      if (a?.url && !seen.has(a.url)) {
+        seen.add(a.url);
+        adaptiveFormats.push({
+          url: a.url,
+          type: `audio/${a.format || 'mp4'}`,
+        });
+      }
+    }
+
+    return {
+      ...data,
+      formatStreams: [],
+      adaptiveFormats,
+      _normalizedFrom: baseUrl,
+    };
+  }
+
+  // ── 既存の links 形式: {platform, links:[{text, href}]} ──
   const links = Array.isArray(data?.links) ? data.links : [];
   const formatStreams = [];
   const adaptiveFormats = [];
@@ -202,31 +254,36 @@ async function fetchFastestApi(videoId, mode) {
   if (!Array.isArray(apiList) || apiList.length === 0) throw new Error('APIリストが空です');
   apiList = filterApiList(apiList, mode);
 
-  //  一気に同時スタート
+  // 一気に同時スタート
   const requests = apiList.map(baseUrl => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
 
-const isExtractApi = /k-tube-api-v5\.opik\.net/.test(baseUrl);
+    const isV5Extract = /k-tube-api-v5\.opik\.net/.test(baseUrl);
+    const isV6Stream  = /k-tube-api-v6\.opik\.net/.test(baseUrl);
 
-const url = isExtractApi
-  ? `/api/opik-proxy/api/extract`      // 自サーバー経由に変更
-  : `${baseUrl}/video?v=${videoId}`;
+    const url = isV5Extract
+      ? `/api/opik-proxy/api/extract`
+      : isV6Stream
+        ? `${baseUrl}/api/stream?videoId=${encodeURIComponent(videoId)}`
+        : `${baseUrl}/video?v=${videoId}`;
 
-    const init = isExtractApi
+    const init = isV5Extract
       ? {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}` }),
           signal: controller.signal,
         }
-      : { signal: controller.signal };
+      : { signal: controller.signal };  // v6 は GET
 
     return fetch(url, init)
       .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json(); })
       .then(data => {
         clearTimeout(timer);
-        const normalized = isExtractApi ? normalizeExtractResponse(data, baseUrl) : data;
+        const normalized = (isV5Extract || isV6Stream)
+          ? normalizeExtractResponse(data, baseUrl)
+          : data;
         // 動画URLが取れているか軽く検証
         const hasVideo =
           normalized?.formatStreams?.length ||
@@ -280,6 +337,21 @@ function waitForMediaReady(el, timeoutMs = 10000) {
   });
 }
 
+// ==================== 音声同期（多重登録防止） ====================
+let _audioSyncBound = false;
+function syncVideoAudio() {
+  if (!audioEl || _audioSyncBound) return;
+  _audioSyncBound = true;
+  videoEl.addEventListener("play", () => audioEl.play().catch(() => {}));
+  videoEl.addEventListener("pause", () => audioEl.pause());
+  videoEl.addEventListener("seeking", () => { audioEl.currentTime = videoEl.currentTime; });
+  videoEl.addEventListener("ratechange", () => { audioEl.playbackRate = videoEl.playbackRate; });
+  videoEl.addEventListener("volumechange", () => {
+    audioEl.volume = videoEl.volume;
+    audioEl.muted = videoEl.muted;
+  });
+}
+
 // ==================== 単一モード読み込み ====================
 async function tryLoadWithMode(targetMode) {
   let streamData;
@@ -290,8 +362,9 @@ async function tryLoadWithMode(targetMode) {
 
     if (targetMode === "api1-original1") {
       const videoFormat = data.adaptiveFormats?.find(f =>
-        f.type?.includes("video/mp4") && (f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080"))
-      ) || data.adaptiveFormats?.find(f => f.type?.includes("video/mp4"));
+        (f.type?.includes("video/mp4") || f.type?.includes("video/webm")) &&
+        (f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080"))
+      ) || data.adaptiveFormats?.find(f => f.type?.includes("video/"));
       const audioFormat = data.adaptiveFormats?.find(f =>
         f.type?.includes("audio/mp4") || f.type?.includes("audio")
       );
@@ -410,19 +483,6 @@ async function loadVideoWithFallback() {
     `${attempts}回試行しましたが再生できませんでした<br><br>` +
     `別の再生方法を試してください。`
   );
-}
-
-// ==================== 音声同期 ====================
-function syncVideoAudio() {
-  if (!audioEl) return;
-  videoEl.addEventListener("play", () => audioEl.play().catch(() => {}));
-  videoEl.addEventListener("pause", () => audioEl.pause());
-  videoEl.addEventListener("seeking", () => { audioEl.currentTime = videoEl.currentTime; });
-  videoEl.addEventListener("ratechange", () => { audioEl.playbackRate = videoEl.playbackRate; });
-  videoEl.addEventListener("volumechange", () => {
-    audioEl.volume = videoEl.volume;
-    audioEl.muted = videoEl.muted;
-  });
 }
 
 function showError(message) {
@@ -617,8 +677,7 @@ function selectSubtitle(sub) {
   track.kind = 'subtitles';
   track.label = sub.label || sub.languageCode;
   track.srclang = sub.languageCode;
-  // playwatch.js の selectSubtitle 内
-track.src = `/captions/${videoId}?label=${encodeURIComponent(sub.languageCode)}`;
+  track.src = `/captions/${videoId}?label=${encodeURIComponent(sub.languageCode)}`;
   track.default = true;
   track.addEventListener('load', () => {
     track.track.mode = 'showing';
