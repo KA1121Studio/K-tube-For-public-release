@@ -101,62 +101,42 @@ const MODE_LABELS = {
 };
 function modeLabel(m) { return MODE_LABELS[m] || m; }
 
-// ==================== APIフィルタ ====================
-const API_FILTERS = { "api1-high": ["/.netlify/functions"] };
-function filterApiList(apiList, mode) {
-  const patterns = API_FILTERS[mode];
-  if (!patterns || patterns.length === 0) return apiList;
-  const filtered = apiList.filter(url => patterns.some(p => url.includes(p)));
-  if (filtered.length === 0) return apiList;
-  return filtered;
-}
-
 // ==================== API.json キャッシュ ====================
 let _apiListCache = null;
 
-// 追加：新規API（既存と同時スタート用）
-const EXTRA_API_BASES = [
-  "http://k-tube-api-v5.opik.net:8080",
-  "https://k-tube-api-v6.opik.net",
-];
+// v5 は api1-original2 専用、v6 は api1-original1 専用
+const V5_BASE = "https://k-tube-api-v5.opik.net";
+const V6_BASE = "https://k-tube-api-v6.opik.net";
 
-async function getApiList() {
+// 既存API（/video?v= 形式）用のリスト（API.json 由来）
+async function getLegacyApiList() {
   if (_apiListCache) return _apiListCache;
-
-  // 既存リストに新APIを後ろに連結（重複除外）
-  const mergeExtra = (list) =>
-    Array.from(new Set([...(Array.isArray(list) ? list : []), ...EXTRA_API_BASES]));
-
   try {
     const cached = sessionStorage.getItem('ktube_api_list');
     if (cached) {
-      _apiListCache = mergeExtra(JSON.parse(cached));
-      try { sessionStorage.setItem('ktube_api_list', JSON.stringify(_apiListCache)); } catch (e) {}
+      _apiListCache = JSON.parse(cached);
       return _apiListCache;
     }
   } catch (e) {}
-
   try {
     const res = await fetch('/API.json');
     if (!res.ok) throw new Error('API.json の読み込みに失敗');
     const list = await res.json();
-    _apiListCache = mergeExtra(list);
+    _apiListCache = Array.isArray(list) ? list : [];
     try { sessionStorage.setItem('ktube_api_list', JSON.stringify(_apiListCache)); } catch (e) {}
     return _apiListCache;
   } catch (err) {
-    return [
-      "https://splendid-jelly-e731bd.netlify.app/.netlify/functions",
-      ...EXTRA_API_BASES,
-    ];
+    return ["https://splendid-jelly-e731bd.netlify.app/.netlify/functions"];
   }
 }
 
 // ==================== APIレスポンス → 既存形式へ正規化 ====================
+// v5/v6 共通の {best, videos, audios} 形式を正規化
 function normalizeExtractResponse(data, baseUrl) {
   // すでに formatStreams / adaptiveFormats を持つならそのまま
   if (data && (data.formatStreams || data.adaptiveFormats)) return data;
 
-  // ── v6 形式: { best:{videoUrl,audioUrl}, videos:[...], audios:[...] } ──
+  // ── {best:{videoUrl,audioUrl}, videos:[...], audios:[...]} 形式 ──
   if (data && data.best && (data.best.videoUrl || data.best.audioUrl)) {
     const adaptiveFormats = [];
     const seen = new Set();
@@ -218,9 +198,7 @@ function normalizeExtractResponse(data, baseUrl) {
     if (!href) continue;
     const text = (l.text || "").toLowerCase();
 
-    // 音声のみ判定
     const isAudio = /audio|音声|m4a|mp3/.test(text) || /mime=audio/.test(href);
-    // 画質ラベル抽出（"360P" / "720p" / "1080P" など）
     const qMatch = (l.text || "").match(/(\d{3,4})\s*[pP]/);
     const qualityLabel = qMatch ? `${qMatch[1]}p` : undefined;
 
@@ -233,9 +211,7 @@ function normalizeExtractResponse(data, baseUrl) {
     if (isAudio) {
       adaptiveFormats.push(fmt);
     } else {
-      // 音声込み（progressive）として formatStreams に入れる
       formatStreams.push(fmt);
-      // 高画質側でも使えるよう adaptive にも入れておく
       adaptiveFormats.push(fmt);
     }
   }
@@ -248,49 +224,57 @@ function normalizeExtractResponse(data, baseUrl) {
   };
 }
 
-// ==================== APIで動画情報を取得 ====================
-async function fetchFastestApi(videoId, mode) {
-  let apiList = await getApiList();
-  if (!Array.isArray(apiList) || apiList.length === 0) throw new Error('APIリストが空です');
-  apiList = filterApiList(apiList, mode);
+// ==================== v5/v6 専用フェッチ ====================
+async function fetchV6(videoId) {
+  const url = `${V6_BASE}/api/stream?videoId=${encodeURIComponent(videoId)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const normalized = normalizeExtractResponse(data, V6_BASE);
+    const hasVideo = normalized?.adaptiveFormats?.length;
+    if (!hasVideo) throw new Error('v6: 動画URLなし');
+    return normalized;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  // 一気に同時スタート
+async function fetchV5(videoId) {
+  const url = `${V5_BASE}/api/stream?videoId=${encodeURIComponent(videoId)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const normalized = normalizeExtractResponse(data, V5_BASE);
+    const hasVideo = normalized?.adaptiveFormats?.length;
+    if (!hasVideo) throw new Error('v5: 動画URLなし');
+    return normalized;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ==================== 既存APIで動画情報を取得（api2 用） ====================
+async function fetchFastestLegacy(videoId) {
+  const apiList = await getLegacyApiList();
+  if (!Array.isArray(apiList) || apiList.length === 0) throw new Error('APIリストが空です');
+
   const requests = apiList.map(baseUrl => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-
-    const isV5Extract = /k-tube-api-v5\.opik\.net/.test(baseUrl);
-    const isV6Stream  = /k-tube-api-v6\.opik\.net/.test(baseUrl);
-
-    const url = isV5Extract
-      ? `/api/opik-proxy/api/extract`
-      : isV6Stream
-        ? `${baseUrl}/api/stream?videoId=${encodeURIComponent(videoId)}`
-        : `${baseUrl}/video?v=${videoId}`;
-
-    const init = isV5Extract
-      ? {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}` }),
-          signal: controller.signal,
-        }
-      : { signal: controller.signal };  // v6 は GET
-
-    return fetch(url, init)
+    const url = `${baseUrl}/video?v=${encodeURIComponent(videoId)}`;
+    return fetch(url, { signal: controller.signal })
       .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json(); })
       .then(data => {
         clearTimeout(timer);
-        const normalized = (isV5Extract || isV6Stream)
-          ? normalizeExtractResponse(data, baseUrl)
-          : data;
-        // 動画URLが取れているか軽く検証
-        const hasVideo =
-          normalized?.formatStreams?.length ||
-          normalized?.adaptiveFormats?.length ||
-          normalized?.video;
+        const hasVideo = data?.formatStreams?.length || data?.adaptiveFormats?.length || data?.video;
         if (!hasVideo) throw new Error('動画URLなし');
-        return { data: normalized, source: baseUrl };
+        return { data, source: baseUrl };
       })
       .catch(err => { clearTimeout(timer); throw err; });
   });
@@ -352,37 +336,37 @@ function syncVideoAudio() {
   });
 }
 
+// ==================== 高画質（video+audio分離）をセット ====================
+// v6(api1-1) と v5(api1-2) の両方で使う分離ストリーム再生
+async function playSeparated(data) {
+  const videoFormat = data.adaptiveFormats?.find(f =>
+    (f.type?.includes("video/mp4") || f.type?.includes("video/webm")) &&
+    (f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080"))
+  ) || data.adaptiveFormats?.find(f => f.type?.includes("video/"));
+  const audioFormat = data.adaptiveFormats?.find(f =>
+    f.type?.includes("audio/mp4") || f.type?.includes("audio")
+  );
+  if (!videoFormat?.url) throw new Error("高画質ビデオストリームが見つかりません");
+  if (!audioFormat?.url) throw new Error("音声ストリームが見つかりません");
+  videoEl.src = transformStreamUrl(videoFormat.url);
+  attachAudio(transformStreamUrl(audioFormat.url));
+  syncVideoAudio();
+  await waitForMediaReady(videoEl, 10000);
+}
+
 // ==================== 単一モード読み込み ====================
 async function tryLoadWithMode(targetMode) {
   let streamData;
 
-  if (targetMode === "api1-original1" || targetMode === "api1-original2") {
-    const apiMode = targetMode === "api1-original1" ? "api1-high" : "api1-prog";
-    const data = await fetchFastestApi(videoId, apiMode);
-
-    if (targetMode === "api1-original1") {
-      const videoFormat = data.adaptiveFormats?.find(f =>
-        (f.type?.includes("video/mp4") || f.type?.includes("video/webm")) &&
-        (f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080"))
-      ) || data.adaptiveFormats?.find(f => f.type?.includes("video/"));
-      const audioFormat = data.adaptiveFormats?.find(f =>
-        f.type?.includes("audio/mp4") || f.type?.includes("audio")
-      );
-      if (!videoFormat?.url) throw new Error("高画質ビデオストリームが見つかりません");
-      if (!audioFormat?.url) throw new Error("音声ストリームが見つかりません");
-      videoEl.src = transformStreamUrl(videoFormat.url);
-      attachAudio(transformStreamUrl(audioFormat.url));
-      syncVideoAudio();
-      await waitForMediaReady(videoEl, 10000);
-    } else {
-      const prog = data.formatStreams?.find(f =>
-        f.type?.includes("video/mp4") && (f.qualityLabel?.includes("360") || f.itag === 18)
-      ) || data.formatStreams?.[0];
-      if (!prog?.url) throw new Error("音声込みストリームが見つかりません");
-      videoEl.src = transformStreamUrl(prog.url);
-      detachAudio();
-      await waitForMediaReady(videoEl, 10000);
-    }
+  if (targetMode === "api1-original1") {
+    // api1-1: v6 専用（best.videoUrl + best.audioUrl）
+    const data = await fetchV6(videoId);
+    await playSeparated(data);
+  }
+  else if (targetMode === "api1-original2") {
+    // api1-2: v5 専用（分離ストリーム）
+    const data = await fetchV5(videoId);
+    await playSeparated(data);
   }
   else if (targetMode === "api2-original1" || targetMode === "api2-original2") {
     const apiEndpoint = targetMode === "api2-original2" ? "/video360" : "/video";
@@ -408,6 +392,7 @@ async function tryLoadWithMode(targetMode) {
     throw new Error("official はこのプレイヤーでは直接再生できません");
   }
   else {
+    // default / 360: 既存API（/video?v=）または自サーバー
     const apiEndpoint = targetMode === "360" ? "/video360" : "/video";
     const res = await fetch(`${apiEndpoint}?id=${videoId}`);
     if (!res.ok) throw new Error(`yt-dlp APIエラー: ${res.status}`);
