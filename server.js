@@ -448,6 +448,28 @@ const MAX_INVIDIOUS = 20;
 const API_TIMEOUT = 6000;
 
 // ====================== /piped-streams/:id（説明文取得） ======================
+app.get('/piped-streams/:videoId', async (req, res) => {
+  const { videoId } = req.params;
+  if (!videoId) return res.status(400).json({ error: 'video id required' });
+
+  const candidates = UNIQUE_PIPED.slice(0, 5);  // 先頭5件だけ
+  for (const base of candidates) {
+    const url = `${base}/streams/${videoId}`;
+    try {
+      const r = await fetch(url, {
+        headers: { 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(4000)  // 8秒→4秒
+      });
+      if (!r.ok) continue;
+      const data = await r.json();
+      return res.json({ description: data.description || '' });
+    } catch (e) {}
+  }
+  res.json({ description: '' });
+});
+
+
+// ====================== /piped-streams/:id（説明文取得） ======================
 // Piped の /streams/:id を叩いて description を返す
 app.get('/piped-streams/:videoId', async (req, res) => {
   const { videoId } = req.params;
