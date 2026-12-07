@@ -1000,10 +1000,55 @@ async function renderWatch(videoId) {
       relatedList.innerHTML = '<div style="padding:20px; text-align:center; color:#606060;">読み込み中...</div>';
     }
 
-    // ── ⑤ メタデータ取得（await するが、骨組みは既に出ている） ──
-    const rawMeta = await fetchFastestNetlify(videoId).catch(() => null);
-    const metaData = normalizeMetadata(rawMeta || {}, 'K-tube API (race)');
+    // ── ⑤ メタデータ取得（初期型と同じ /search?q=videoId 方式で高速化） ──
+    let rawMeta = null;
+    try {
+      const searchData = await pipedFetch('/search', { q: videoId, filter: 'videos' });
+      let items = [];
+      if (Array.isArray(searchData)) {
+        items = searchData;
+      } else if (searchData && typeof searchData === 'object') {
+        items = searchData.items || searchData.results || searchData.videos || [];
+      }
+      rawMeta = items.find(item =>
+        item.url?.includes(videoId) || item.url?.includes(`v=${videoId}`)
+      ) || null;
+    } catch (e) {
+      console.warn('メタデータ取得失敗（/search）:', e);
+    }
 
+    // 説明文を初期型方式で取得（/piped-streams → /yt-desc フォールバック）
+    let streamsDesc = '';
+    try {
+      const streamsRes = await fetch(`/piped-streams/${videoId}`);
+      if (streamsRes.ok) {
+        const streamsData = await streamsRes.json();
+        streamsDesc = streamsData.description || '';
+      } else {
+        console.warn('piped-streams status:', streamsRes.status);
+      }
+    } catch (e) {
+      console.warn('piped-streams fetch error:', e);
+    }
+    if (!streamsDesc) {
+      try {
+        const ytRes = await fetch(`/yt-desc/${videoId}`);
+        if (ytRes.ok) {
+          const ytData = await ytRes.json();
+          streamsDesc = ytData.description || '';
+          console.log('説明文 yt-dlp から取得成功');
+        } else {
+          console.warn('yt-desc status:', ytRes.status);
+        }
+      } catch (e) {
+        console.warn('yt-desc fetch error:', e);
+      }
+    }
+
+    const metaData = normalizeMetadata(rawMeta || {}, 'piped-search');
+    if (streamsDesc) metaData.description = streamsDesc;
+
+    const title = metaData.title || pending?.title || `動画（ID: ${videoId}）`;
     const title = metaData.title || pending?.title || `動画（ID: ${videoId}）`;
     const views = fmtNum(metaData.viewCount ?? metaData.views ?? pending?.views ?? 0);
     const likes = fmtNum(metaData.likeCount ?? 0);
