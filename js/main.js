@@ -1104,14 +1104,11 @@ async function renderWatch(videoId) {
       }
     }, 0);
 
-    // ── ⑥ チャンネル情報（初期型と同じ：metaData の値のみ、追加取得なし） ──
-    const chName = rawMeta?.uploaderName || rawMeta?.uploader || metaData.uploader || metaData.author || pending?.channelName || '---';
-    const chId = rawMeta?.uploaderUrl?.split('/').pop() || metaData.channelId || metaData.authorId || pending?.channelId || '';
-    const chThumb = toYt3Avatar(
-      rawMeta?.uploaderAvatar || metaData.uploaderAvatar || metaData.avatar || pending?.channelThumb || '',
-      88
-    );
-    const subscriberCount = rawMeta?.uploaderSubscriberCount ?? metaData.subscriberCount ?? 0;
+    // ── ⑥ チャンネル情報（初期型と完全一致：metaData の値のみ） ──
+    const chName = metaData.uploader || metaData.uploaderName || '---';
+    const chId = (metaData.uploaderUrl?.split('/').pop()) || metaData.channelId || '';
+    const chThumb = metaData.uploaderAvatar || metaData.thumbnail || '';
+    const subscriberCount = metaData.subscriberCount || 0;
 
     const chLinkEl = document.getElementById('watchChLink');
     if (chLinkEl) {
@@ -1124,44 +1121,15 @@ async function renderWatch(videoId) {
     }
     const subsEl0 = document.getElementById('watchChSubs');
     if (subsEl0) {
-      subsEl0.textContent = (typeof subscriberCount === 'number' ? fmtNum(subscriberCount) : '---') + ' 人の登録者';
+      subsEl0.textContent = fmtNum(subscriberCount) + ' 人の登録者';
     }
 
-    // チャンネル情報を後から取得（待たない）
-    if (chId) {
-      (async () => {
-        try {
-          const thumb = await getChannelThumbPiped(chId);
-          if (thumb) {
-            const img = document.getElementById('watchChThumb');
-            if (img) img.src = thumb;
-          }
-        } catch (e) {}
-        try {
-          const channelData = await pipedFetch(`/channel/${chId}`);
-          if (channelData) {
-            if (channelData.name) {
-              const link = document.getElementById('watchChLink');
-              if (link) link.textContent = channelData.name;
-            }
-            if (typeof channelData.subscriberCount === 'number' && channelData.subscriberCount > 0) {
-              const subsEl = document.getElementById('watchChSubs');
-              if (subsEl) subsEl.textContent = `${fmtNum(channelData.subscriberCount)} 人の登録者`;
-            } else if (channelData.subscriberCount === -1 || channelData.subscriberCount === null) {
-              const subsEl = document.getElementById('watchChSubs');
-              if (subsEl) subsEl.textContent = '非公開';
-            }
-          }
-        } catch (e) {}
-      })();
-    }
-
-    // 履歴追加
+  // 履歴追加
     if (title) {
       addToHistory(videoId, title, metaData.thumbnail || pending?.thumbnail || '', chName, metaData.uploaderUrl || (chId ? `/channel/${chId}` : ''));
     }
 
-        // ── ⑦ 関連動画（初期型と同じ：⑤の searchItems を再利用、追加検索なし） ──
+       // ── ⑦ 関連動画（初期型と完全一致：⑤の searchItems を再利用、サムネは公式から） ──
     if (relatedList) {
       const relatedItems = searchItems.filter(item => {
         const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
@@ -1172,7 +1140,8 @@ async function renderWatch(videoId) {
         relatedList.innerHTML = '';
         relatedItems.slice(0, 6).forEach(item => {
           const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
-          const thumb = item.thumbnail || `https://i.ytimg.com/vi/${relVid}/mqdefault.jpg`;
+          // サムネは公式YouTubeから直接取得
+          const thumb = `https://i.ytimg.com/vi/${relVid}/mqdefault.jpg`;
           const div = document.createElement('div');
           div.className = 'related-item';
           div.innerHTML = `
