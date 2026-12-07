@@ -447,6 +447,62 @@ const MAX_PIPED = 20;
 const MAX_INVIDIOUS = 20;
 const API_TIMEOUT = 6000;
 
+// ====================== /piped-streams/:id（説明文取得） ======================
+// Piped の /streams/:id を叩いて description を返す
+app.get('/piped-streams/:videoId', async (req, res) => {
+  const { videoId } = req.params;
+  if (!videoId) return res.status(400).json({ error: 'video id required' });
+
+  // 既存の pipedInstances を利用（server.js 内で定義済み）
+  for (const base of pipedInstances) {
+    const url = `${base}/streams/${videoId}`;
+    try {
+      const r = await fetch(url, {
+        headers: {
+          'Accept': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!r.ok) {
+        console.log(`[piped-streams] ${base} → ${r.status}`);
+        continue;
+      }
+      const data = await r.json();
+      return res.json({ description: data.description || '' });
+    } catch (e) {
+      console.warn(`[piped-streams] ${base} error:`, e.message);
+    }
+  }
+  // 全滅時は空で返す（main.js 側で /yt-desc にフォールバック）
+  res.json({ description: '' });
+});
+
+// ====================== /yt-desc/:id（説明文 yt-dlp フォールバック） ======================
+// yt-dlp で説明文だけ取得（--get-description）
+app.get('/yt-desc/:videoId', async (req, res) => {
+  const { videoId } = req.params;
+  if (!videoId) return res.status(400).json({ error: 'video id required' });
+
+  try {
+    const output = execSync(
+      `yt-dlp --cookies youtube-cookies.txt \
+--js-runtimes node \
+--remote-components ejs:github \
+--sleep-requests 1 \
+--user-agent "Mozilla/5.0" \
+--get-description \
+https://youtu.be/${videoId}`,
+      { timeout: 20000, maxBuffer: 1024 * 1024 * 5 }
+    ).toString().trim();
+
+    res.json({ description: output || '' });
+  } catch (e) {
+    console.error('yt-desc error:', e.message);
+    res.status(500).json({ error: 'yt-desc failed', message: e.message });
+  }
+});
+
 app.get('/api/v2/video', async (req, res) => {
   const videoId = req.query.v;
   if (!videoId) return res.status(400).json({ error: "video id required" });
