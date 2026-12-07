@@ -1049,7 +1049,6 @@ async function renderWatch(videoId) {
     if (streamsDesc) metaData.description = streamsDesc;
 
     const title = metaData.title || pending?.title || `動画（ID: ${videoId}）`;
-    const title = metaData.title || pending?.title || `動画（ID: ${videoId}）`;
     const views = fmtNum(metaData.viewCount ?? metaData.views ?? pending?.views ?? 0);
     const likes = fmtNum(metaData.likeCount ?? 0);
     let uploaded = '---';
