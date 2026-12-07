@@ -174,6 +174,22 @@ async function pipedFetch(endpoint, params = {}) {
 }
 
 // ─────────────────────────────────────────────
+// 再生ページ専用：/piped プロキシ1本で高速取得
+// （ホーム・検索等の pipedFetch には影響しない）
+// ─────────────────────────────────────────────
+async function watchFetchFast(endpoint, params = {}) {
+  const path = endpoint.startsWith('/') ? endpoint : '/' + endpoint;
+  const qs = new URLSearchParams(params).toString();
+  const full = qs ? `${path}?${qs}` : path;
+  const res = await fetch(`${PIPED_API_BASE}${full}`, {
+    method: 'GET',
+    headers: { 'Accept': 'application/json' }
+  });
+  if (!res.ok) throw new Error(`piped proxy error: ${res.status}`);
+  return res.json();
+}
+
+// ─────────────────────────────────────────────
 // チャンネルアイコンURLを yt3.ggpht.com に変換
 // ─────────────────────────────────────────────
 function toYt3Avatar(url, size = 88) {
@@ -1000,11 +1016,11 @@ async function renderWatch(videoId) {
       relatedList.innerHTML = '<div style="padding:20px; text-align:center; color:#606060;">読み込み中...</div>';
     }
 
-        // ── ⑤ メタデータ取得（初期型と同じ /search?q=videoId 1回で共有） ──
+    // ── ⑤ メタデータ取得（再生ページ専用・/piped プロキシ1本で高速） ──
     let rawMeta = null;
     let searchItems = [];
     try {
-      const searchData = await pipedFetch('/search', { q: videoId, filter: 'videos' });
+      const searchData = await watchFetchFast('/search', { q: videoId, filter: 'videos' });
       if (Array.isArray(searchData)) {
         searchItems = searchData;
       } else if (searchData && typeof searchData === 'object') {
