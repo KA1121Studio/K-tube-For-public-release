@@ -174,22 +174,6 @@ async function pipedFetch(endpoint, params = {}) {
 }
 
 // ─────────────────────────────────────────────
-// 再生ページ専用：/piped プロキシ1本で高速取得
-// （ホーム・検索等の pipedFetch には影響しない）
-// ─────────────────────────────────────────────
-async function watchFetchFast(endpoint, params = {}) {
-  const path = endpoint.startsWith('/') ? endpoint : '/' + endpoint;
-  const qs = new URLSearchParams(params).toString();
-  const full = qs ? `${path}?${qs}` : path;
-  const res = await fetch(`${PIPED_API_BASE}${full}`, {
-    method: 'GET',
-    headers: { 'Accept': 'application/json' }
-  });
-  if (!res.ok) throw new Error(`piped proxy error: ${res.status}`);
-  return res.json();
-}
-
-// ─────────────────────────────────────────────
 // チャンネルアイコンURLを yt3.ggpht.com に変換
 // ─────────────────────────────────────────────
 function toYt3Avatar(url, size = 88) {
@@ -1016,23 +1000,22 @@ async function renderWatch(videoId) {
       relatedList.innerHTML = '<div style="padding:20px; text-align:center; color:#606060;">読み込み中...</div>';
     }
 
-    // ── ⑤ メタデータ取得（再生ページ専用・/piped プロキシ1本で高速） ──
+    // ── ⑤ メタデータ取得（初期型と同じ /search?q=videoId 方式で高速化） ──
     let rawMeta = null;
-    let searchItems = [];
     try {
-      const searchData = await watchFetchFast('/search', { q: videoId, filter: 'videos' });
+      const searchData = await pipedFetch('/search', { q: videoId, filter: 'videos' });
+      let items = [];
       if (Array.isArray(searchData)) {
-        searchItems = searchData;
+        items = searchData;
       } else if (searchData && typeof searchData === 'object') {
-        searchItems = searchData.items || searchData.results || searchData.videos || [];
+        items = searchData.items || searchData.results || searchData.videos || [];
       }
-      rawMeta = searchItems.find(item =>
+      rawMeta = items.find(item =>
         item.url?.includes(videoId) || item.url?.includes(`v=${videoId}`)
       ) || null;
     } catch (e) {
       console.warn('メタデータ取得失敗（/search）:', e);
     }
-    
 
     // 説明文を初期型方式で取得（/piped-streams → /yt-desc フォールバック）
     let streamsDesc = '';
@@ -1120,16 +1103,20 @@ async function renderWatch(videoId) {
       }
     }, 0);
 
-    // ── ⑥ チャンネル情報（初期型と完全一致：metaData の値のみ） ──
-    const chName = metaData.uploader || metaData.uploaderName || '---';
-    const chId = (metaData.uploaderUrl?.split('/').pop()) || metaData.channelId || '';
-    const chThumb = metaData.uploaderAvatar || metaData.thumbnail || '';
-    const subscriberCount = metaData.subscriberCount || 0;
+    // ── ⑥ チャンネル情報（仮表示 → 後から埋める） ──
+    let chName = metaData.uploader || metaData.author || metaData.channelName || metaData.uploaderName || pending?.channelName || '不明';
+    let chId = metaData.channelId || metaData.authorId || (metaData.uploaderUrl?.split('/').pop() || '') || pending?.channelId || '';
+    let chThumb = toYt3Avatar(metaData.uploaderAvatar || metaData.avatar || '', 88);
+    let subscriberCount = metaData.subscriberCount ?? 0;
 
     const chLinkEl = document.getElementById('watchChLink');
     if (chLinkEl) {
       chLinkEl.textContent = chName;
       chLinkEl.href = chId ? `#channel=${chId}` : '#';
+      chLinkEl.addEventListener('click', e => {
+        e.preventDefault();
+        if (chId) location.hash = `channel=${chId}`;
+      });
     }
     if (chThumb) {
       const img = document.getElementById('watchChThumb');
@@ -1137,61 +1124,126 @@ async function renderWatch(videoId) {
     }
     const subsEl0 = document.getElementById('watchChSubs');
     if (subsEl0) {
-      subsEl0.textContent = fmtNum(subscriberCount) + ' 人の登録者';
+      subsEl0.textContent = (typeof subscriberCount === 'number' ? fmtNum(subscriberCount) : '---') + ' 人の登録者';
     }
 
-  // 履歴追加
+    // チャンネル情報を後から取得（待たない）
+    if (chId) {
+      (async () => {
+        try {
+          const thumb = await getChannelThumbPiped(chId);
+          if (thumb) {
+            const img = document.getElementById('watchChThumb');
+            if (img) img.src = thumb;
+          }
+        } catch (e) {}
+        try {
+          const channelData = await pipedFetch(`/channel/${chId}`);
+          if (channelData) {
+            if (channelData.name) {
+              const link = document.getElementById('watchChLink');
+              if (link) link.textContent = channelData.name;
+            }
+            if (typeof channelData.subscriberCount === 'number' && channelData.subscriberCount > 0) {
+              const subsEl = document.getElementById('watchChSubs');
+              if (subsEl) subsEl.textContent = `${fmtNum(channelData.subscriberCount)} 人の登録者`;
+            } else if (channelData.subscriberCount === -1 || channelData.subscriberCount === null) {
+              const subsEl = document.getElementById('watchChSubs');
+              if (subsEl) subsEl.textContent = '非公開';
+            }
+          }
+        } catch (e) {}
+      })();
+    }
+
+    // 履歴追加
     if (title) {
       addToHistory(videoId, title, metaData.thumbnail || pending?.thumbnail || '', chName, metaData.uploaderUrl || (chId ? `/channel/${chId}` : ''));
     }
 
-       // ── ⑦ 関連動画（初期型と完全一致：⑤の searchItems を再利用、サムネは公式から） ──
+    // ── ⑦ 関連動画を非同期取得 ──
     if (relatedList) {
-      const relatedItems = searchItems.filter(item => {
-        const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
-        return relVid && relVid !== videoId;
-      });
+      (async () => {
+        try {
+          let items = [];
+          let searchQuery = metaData.title || title || videoId;
+          if (metaData.uploader || metaData.uploaderName) {
+            searchQuery += ' ' + (metaData.uploader || metaData.uploaderName);
+          }
 
-      if (relatedItems.length > 0) {
-        relatedList.innerHTML = '';
-        relatedItems.slice(0, 6).forEach(item => {
-          const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
-          // サムネは公式YouTubeから直接取得
-          const thumb = `https://i.ytimg.com/vi/${relVid}/mqdefault.jpg`;
-          const div = document.createElement('div');
-          div.className = 'related-item';
-          div.innerHTML = `
-            <div class="related-thumb">
-              <img src="${thumb}" alt="" loading="lazy" decoding="async"
-                onerror="this.src='https://i.ytimg.com/vi/${relVid}/mqdefault.jpg'">
-            </div>
-            <div class="related-info">
-              <div class="title">${escapeHtml(item.title || '(タイトルなし)')}</div>
-              <div style="color:#606060;font-size:13px">
-                ${escapeHtml(item.uploaderName || item.uploader || '不明')} ・ ${fmtNum(item.views || 0)} 回
-              </div>
-            </div>
-          `;
-          div.addEventListener('click', () => {
-            try {
-              sessionStorage.setItem('ktube_pending_watch', JSON.stringify({
-                videoId: relVid,
-                title: item.title || '',
-                thumbnail: thumb,
-                channelName: item.uploaderName || item.uploader || '',
-                channelId: item.uploaderUrl?.split('/').pop() || '',
-                channelThumb: '',
-                views: item.views ?? null,
-                publishedAt: item.uploaded || item.uploadedDate || null
-              }));
-            } catch (e) {}
-            location.hash = `watch=${relVid}`;
+          const relatedData = await pipedFetch('/search', { q: searchQuery, filter: 'videos' });
+          items = Array.isArray(relatedData) ? relatedData :
+                  (relatedData?.items || relatedData?.results || relatedData?.videos || []);
+
+          items = items.filter(item => {
+            const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
+            return relVid && relVid !== videoId;
           });
-          relatedList.appendChild(div);
-        });
-      } else {
-        relatedList.innerHTML = '<div style="padding:20px; color:#606060;">関連動画が見つかりませんでした</div>';
-      }
+
+          if (items.length < 6) {
+            const fallback = await pipedFetch('/search', { q: metaData.title || title || videoId });
+            let more = Array.isArray(fallback) ? fallback :
+                       (fallback?.items || fallback?.results || fallback?.videos || []);
+            more = more.filter(item => {
+              const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
+              return relVid && relVid !== videoId;
+            });
+            items = [...items, ...more];
+          }
+
+          const seen = new Set();
+          items = items.filter(item => {
+            const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
+            if (seen.has(relVid)) return false;
+            seen.add(relVid);
+            return true;
+          });
+
+          const finalItems = items.slice(0, 6);
+          if (finalItems.length) {
+            relatedList.innerHTML = '';
+            finalItems.forEach(item => {
+              const relVid = item.url?.split('v=')[1] || item.url?.split('/').pop() || '';
+              const thumb = `https://i.ytimg.com/vi/${relVid}/mqdefault.jpg`;
+              const div = document.createElement('div');
+              div.className = 'related-item';
+              div.innerHTML = `
+                <div class="related-thumb">
+                  <img src="${thumb}" alt="" loading="lazy" decoding="async"
+                    onerror="this.src='https://i.ytimg.com/vi/${relVid}/mqdefault.jpg'">
+                </div>
+                <div class="related-info">
+                  <div class="title">${escapeHtml(item.title || '(タイトルなし)')}</div>
+                  <div style="color:#606060;font-size:13px">
+                    ${escapeHtml(item.uploaderName || item.uploader || '不明')} ・ ${fmtNum(item.views || 0)} 回
+                  </div>
+                </div>
+              `;
+              div.addEventListener('click', () => {
+                try {
+                  sessionStorage.setItem('ktube_pending_watch', JSON.stringify({
+                    videoId: relVid,
+                    title: item.title || '',
+                    thumbnail: thumb,
+                    channelName: item.uploaderName || item.uploader || '',
+                    channelId: item.uploaderUrl?.split('/').pop() || '',
+                    channelThumb: '',
+                    views: item.views ?? null,
+                    publishedAt: item.uploaded || item.uploadedDate || null
+                  }));
+                } catch (e) {}
+                location.hash = `watch=${relVid}`;
+              });
+              relatedList.appendChild(div);
+            });
+          } else {
+            relatedList.innerHTML = '<div style="padding:20px; color:#606060;">関連動画が見つかりませんでした</div>';
+          }
+        } catch (e) {
+          console.error('関連動画取得失敗:', e);
+          relatedList.innerHTML = '<div style="padding:20px; color:#c00;">関連動画の読み込みに失敗しました</div>';
+        }
+      })();
     }
 
   } catch (fatalErr) {
