@@ -1,4 +1,4 @@
-// js/playwatch.js 
+// js/playwatch.js
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode") || "default";
@@ -68,6 +68,7 @@ function showModeToast(message) {
 
 // ==================== フォールバック順序 ====================
 const FALLBACK_CHAINS = {
+  "api1-prog":      ["api1-original2", "api1-original1"],
   "official":       ["api1-original2", "api1-original1"],
   "api1-original2": ["api1-original1"],
   "api1-original1": ["api1-original2"],
@@ -94,6 +95,7 @@ const MODE_LABELS = {
   "official":       "公式プレイヤー",
   "api1-original1": "API1・オリジナル1（高画質）",
   "api1-original2": "API1・オリジナル2（音声込み）",
+  "api1-prog":      "API1・プログラム",
   "api2-original1": "API2・オリジナル1（高画質）",
   "api2-original2": "API2・オリジナル2（音声込み）",
   "default":        "デフォルト",
@@ -104,9 +106,11 @@ function modeLabel(m) { return MODE_LABELS[m] || m; }
 // ==================== API.json キャッシュ ====================
 let _apiListCache = null;
 
-// v5 は api1-original2 専用、v6 は api1-original1 専用
+// v5 は api1-original2 専用（/api/extract 形式）、v6 は api1-original1 専用（/api/stream 形式）
 const V5_BASE = "https://k-tube-api-v5.opik.net";
 const V6_BASE = "https://k-tube-api-v6.opik.net";
+// v5 は CORS 非対応のため自サーバーのプロキシ経由
+const V5_PROXY = "/api/opik-proxy/api/extract";
 
 // 既存API（/video?v= 形式）用のリスト（API.json 由来）
 async function getLegacyApiList() {
@@ -131,22 +135,19 @@ async function getLegacyApiList() {
 }
 
 // ==================== APIレスポンス → 既存形式へ正規化 ====================
-// v5/v6 共通の {best, videos, audios} 形式を正規化
 function normalizeExtractResponse(data, baseUrl) {
-  // すでに formatStreams / adaptiveFormats を持つならそのまま
   if (data && (data.formatStreams || data.adaptiveFormats)) return data;
 
-  // ── {best:{videoUrl,audioUrl}, videos:[...], audios:[...]} 形式 ──
+  // ── {best:{videoUrl,audioUrl}, videos:[...], audios:[...]} 形式（v6） ──
   if (data && data.best && (data.best.videoUrl || data.best.audioUrl)) {
     const adaptiveFormats = [];
     const seen = new Set();
 
-    // best の video/audio を高画質候補として先頭に
     if (data.best.videoUrl) {
       adaptiveFormats.push({
         url: data.best.videoUrl,
         type: 'video/webm',
-        qualityLabel: '1080p',
+        // 実際の解像度不明のため qualityLabel は付けない（playSeparated の優先度に影響させない）
       });
       seen.add(data.best.videoUrl);
     }
@@ -158,7 +159,6 @@ function normalizeExtractResponse(data, baseUrl) {
       seen.add(data.best.audioUrl);
     }
 
-    // videos[] を追加
     for (const v of (data.videos || [])) {
       if (v?.url && !seen.has(v.url)) {
         seen.add(v.url);
@@ -169,7 +169,6 @@ function normalizeExtractResponse(data, baseUrl) {
         });
       }
     }
-    // audios[] を追加
     for (const a of (data.audios || [])) {
       if (a?.url && !seen.has(a.url)) {
         seen.add(a.url);
@@ -188,7 +187,7 @@ function normalizeExtractResponse(data, baseUrl) {
     };
   }
 
-  // ── 既存の links 形式: {platform, links:[{text, href}]} ──
+  // ── 既存の links 形式: {platform, links:[{text, href}]}（v5） ──
   const links = Array.isArray(data?.links) ? data.links : [];
   const formatStreams = [];
   const adaptiveFormats = [];
@@ -224,7 +223,7 @@ function normalizeExtractResponse(data, baseUrl) {
   };
 }
 
-// ==================== v5/v6 専用フェッチ ====================
+// ==================== v6 専用フェッチ（/api/stream?videoId= 形式） ====================
 async function fetchV6(videoId) {
   const url = `${V6_BASE}/api/stream?videoId=${encodeURIComponent(videoId)}`;
   const controller = new AbortController();
@@ -233,6 +232,7 @@ async function fetchV6(videoId) {
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (data?.error) throw new Error(`v6: ${data.error}`);
     const normalized = normalizeExtractResponse(data, V6_BASE);
     const hasVideo = normalized?.adaptiveFormats?.length;
     if (!hasVideo) throw new Error('v6: 動画URLなし');
@@ -242,16 +242,23 @@ async function fetchV6(videoId) {
   }
 }
 
+// ==================== v5 専用フェッチ（/api/extract に POST・プロキシ経由） ====================
 async function fetchV5(videoId) {
-  const url = `${V5_BASE}/api/stream?videoId=${encodeURIComponent(videoId)}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 15000); // extract は時間がかかる
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(V5_PROXY, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}` }),
+      signal: controller.signal,
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (data?.error) throw new Error(`v5: ${data.error}`);
     const normalized = normalizeExtractResponse(data, V5_BASE);
-    const hasVideo = normalized?.adaptiveFormats?.length;
+    const hasVideo =
+      normalized?.adaptiveFormats?.length || normalized?.formatStreams?.length;
     if (!hasVideo) throw new Error('v5: 動画URLなし');
     return normalized;
   } finally {
@@ -337,7 +344,6 @@ function syncVideoAudio() {
 }
 
 // ==================== 高画質（video+audio分離）をセット ====================
-// v6(api1-1) と v5(api1-2) の両方で使う分離ストリーム再生
 async function playSeparated(data) {
   const videoFormat = data.adaptiveFormats?.find(f =>
     (f.type?.includes("video/mp4") || f.type?.includes("video/webm")) &&
@@ -351,6 +357,21 @@ async function playSeparated(data) {
   videoEl.src = transformStreamUrl(videoFormat.url);
   attachAudio(transformStreamUrl(audioFormat.url));
   syncVideoAudio();
+  // video と audio の両方の準備完了を待つ（音声失敗も検知）
+  await Promise.all([
+    waitForMediaReady(videoEl, 10000),
+    waitForMediaReady(audioEl, 10000),
+  ]);
+}
+
+// ==================== links 形式（muxed）の単体再生 ====================
+async function playSingleStream(data) {
+  const videoFormat =
+    data.formatStreams?.[0] ||
+    data.adaptiveFormats?.find(f => f.type?.includes('video'));
+  if (!videoFormat?.url) throw new Error('再生可能なストリームなし');
+  detachAudio();
+  videoEl.src = transformStreamUrl(videoFormat.url);
   await waitForMediaReady(videoEl, 10000);
 }
 
@@ -364,9 +385,15 @@ async function tryLoadWithMode(targetMode) {
     await playSeparated(data);
   }
   else if (targetMode === "api1-original2") {
-    // api1-2: v5 専用（分離ストリーム）
+    // api1-2: v5 専用（/api/extract 形式）
     const data = await fetchV5(videoId);
-    await playSeparated(data);
+    const hasAudio = data.adaptiveFormats?.some(f => f.type?.includes('audio'));
+    if (hasAudio) {
+      await playSeparated(data);
+    } else {
+      // links 形式（muxed）は video 単体で再生
+      await playSingleStream(data);
+    }
   }
   else if (targetMode === "api2-original1" || targetMode === "api2-original2") {
     const apiEndpoint = targetMode === "api2-original2" ? "/video360" : "/video";
@@ -392,7 +419,7 @@ async function tryLoadWithMode(targetMode) {
     throw new Error("official はこのプレイヤーでは直接再生できません");
   }
   else {
-    // default / 360: 既存API（/video?v=）または自サーバー
+    // default / 360 / api1-prog: 既存API（/video?id=）または自サーバー
     const apiEndpoint = targetMode === "360" ? "/video360" : "/video";
     const res = await fetch(`${apiEndpoint}?id=${videoId}`);
     if (!res.ok) throw new Error(`yt-dlp APIエラー: ${res.status}`);
@@ -417,9 +444,10 @@ async function tryLoadWithMode(targetMode) {
 // ==================== フォールバック付き読み込み ====================
 async function loadVideoWithFallback() {
   const order = buildAttemptOrder(mode);
-  const MAX_ATTEMPTS = order.length + 8;
+  const MAX_ATTEMPTS = 8;                 // 固定（order 長に依存させない）
   let attempts = 0, index = 0;
   const originalMode = mode;
+  const failedModes = new Set();          // 失敗したモードを記録し無駄なリトライを抑止
 
   while (attempts < MAX_ATTEMPTS) {
     const targetMode = order[index];
@@ -429,7 +457,6 @@ async function loadVideoWithFallback() {
       await tryLoadWithMode(targetMode);
       if (loadingEl) loadingEl.style.display = "none";
 
-      // 字幕リスト取得（動画読み込み成功後）
       loadSubtitles(videoId).catch(e => console.warn('subtitle load failed:', e));
 
       try {
@@ -444,21 +471,13 @@ async function loadVideoWithFallback() {
       return;
     } catch (err) {
       console.warn(`[playwatch] 失敗: ${targetMode} → ${err.message}`);
+      failedModes.add(targetMode);
       index++;
       if (index >= order.length) {
-        const lastTwo = order.slice(-2);
-        const inApi1Loop =
-          lastTwo.length === 2 &&
-          API1_LOOP.includes(lastTwo[0]) &&
-          API1_LOOP.includes(lastTwo[1]) &&
-          lastTwo[0] !== lastTwo[1];
-        if (inApi1Loop) {
-          const lastTried = order[order.length - 1];
-          const otherApi1 = API1_LOOP.find(m => m !== lastTried) || API1_LOOP[0];
-          order.push(otherApi1);
-        } else {
-          order.push(...API1_LOOP);
-        }
+        // 失敗していない API1 系のみリトライ対象に追加
+        const retry = API1_LOOP.filter(m => !failedModes.has(m));
+        if (retry.length === 0) break;    // 全滅 → 早期終了
+        order.push(...retry);
       }
     }
   }
@@ -518,6 +537,7 @@ videoEl.addEventListener('progress', () => {
 
 progressCtn.addEventListener('click', (e) => {
   const rect = progressCtn.getBoundingClientRect();
+  if (rect.width <= 0) return;            // ゼロ除算ガード
   const pct = (e.clientX - rect.left) / rect.width;
   if (videoEl.duration) videoEl.currentTime = pct * videoEl.duration;
 });
@@ -614,12 +634,12 @@ document.addEventListener('click', (e) => {
 // =============================================
 // 字幕機能
 // =============================================
-let _subtitles = [];       // [{label, languageCode, url}]
-let _currentTrack = null;  // 現在の <track>
+let _subtitles = [];
+let _currentTrack = null;
 
 async function loadSubtitles(videoId) {
   try {
-    const res = await fetch(`/captions/${videoId}`);
+    const res = await fetch(`/captions/${encodeURIComponent(videoId)}`);
     if (!res.ok) throw new Error('captions fetch failed');
     const data = await res.json();
     _subtitles = data.captions || [];
@@ -649,7 +669,6 @@ function renderSubtitleList() {
 }
 
 function selectSubtitle(sub) {
-  // 既存トラックを削除
   videoEl.querySelectorAll('track').forEach(t => t.remove());
 
   if (!sub) {
@@ -662,15 +681,11 @@ function selectSubtitle(sub) {
   track.kind = 'subtitles';
   track.label = sub.label || sub.languageCode;
   track.srclang = sub.languageCode;
-  track.src = `/captions/${videoId}?label=${encodeURIComponent(sub.languageCode)}`;
+  track.src = `/captions/${encodeURIComponent(videoId)}?label=${encodeURIComponent(sub.languageCode)}`;
   track.default = true;
-  track.addEventListener('load', () => {
-    track.track.mode = 'showing';
-  });
   videoEl.appendChild(track);
   _currentTrack = track;
 
-  // 字幕リストのselectedを更新
   subtitleList.querySelectorAll('.settings-item').forEach(i => i.classList.remove('selected'));
   [...subtitleList.children].forEach(i => {
     if (i.dataset.lang === sub.languageCode) i.classList.add('selected');
@@ -679,13 +694,15 @@ function selectSubtitle(sub) {
   subtitleBtn.classList.add('active');
   subtitleMenu.style.display = 'none';
 
-  // 字幕ON
-  videoEl.addEventListener('loadedmetadata', () => {
+  // loadedmetadata 一本化：メタデータ確定後に track.mode を showing に
+  const showTrack = () => {
     if (track.track) track.track.mode = 'showing';
-  }, { once: true });
-
-  // トラック読み込み済みなら即時
-  if (track.track) track.track.mode = 'showing';
+  };
+  if (videoEl.readyState >= 1) {
+    showTrack();
+  } else {
+    videoEl.addEventListener('loadedmetadata', showTrack, { once: true });
+  }
 }
 
 // 字幕OFF
@@ -703,19 +720,17 @@ subtitleMenu.addEventListener('click', (e) => {
 subtitleBtn.addEventListener('click', () => {
   const tracks = videoEl.querySelectorAll('track');
   if (tracks.length === 0) {
-    // 字幕なし → メニューを開く
     settingsMenu.style.display = 'none';
     speedMenu.style.display = 'none';
     subtitleMenu.style.display = 'block';
   } else {
-    // 字幕あり → OFF
     videoEl.querySelectorAll('track').forEach(t => t.remove());
     subtitleBtn.classList.remove('active');
     subtitleOverlay.style.display = 'none';
   }
 });
 
-// 自動翻訳メニュー（簡易版：選択した言語で翻訳字幕を取得）
+// 自動翻訳メニュー
 subtitleMenu.addEventListener('click', async (e) => {
   const item = e.target.closest('.settings-item[data-sub="translate"]');
   if (!item) return;
@@ -723,7 +738,7 @@ subtitleMenu.addEventListener('click', async (e) => {
   translateList.innerHTML = '<div class="settings-item" style="opacity:0.5;cursor:default;">読み込み中...</div>';
 
   try {
-    const res = await fetch(`/captions/${videoId}/translate-langs`);
+    const res = await fetch(`/captions/${encodeURIComponent(videoId)}/translate-langs`);
     if (!res.ok) throw new Error('translate langs fetch failed');
     const data = await res.json();
     const langs = data.langs || [];
@@ -750,10 +765,9 @@ function selectTranslation(langCode, langName) {
   track.kind = 'subtitles';
   track.label = langName;
   track.srclang = langCode;
-  track.src = `/captions/${videoId}/translate?tlang=${langCode}`;
+  track.src = `/captions/${encodeURIComponent(videoId)}/translate?tlang=${encodeURIComponent(langCode)}`;
   track.default = true;
 
-  // 読み込み失敗時（501）はトースト表示
   track.addEventListener('error', () => {
     showModeToast('翻訳字幕は現在利用できません');
     track.remove();
