@@ -68,6 +68,7 @@ function showModeToast(message) {
 
 // ==================== フォールバック順序 ====================
 const FALLBACK_CHAINS = {
+  "api1-high":      ["api1-original1", "api1-original2"], 
   "api1-prog":      ["api1-original2", "api1-original1"],
   "official":       ["api1-original2", "api1-original1"],
   "api1-original2": ["api1-original1"],
@@ -95,6 +96,7 @@ const MODE_LABELS = {
   "official":       "公式プレイヤー",
   "api1-original1": "API1・オリジナル1（高画質）",
   "api1-original2": "API1・オリジナル2（音声込み）",
+  "api1-high":      "API1・高画質",  
   "api1-prog":      "API1・プログラム",
   "api2-original1": "API2・オリジナル1（高画質）",
   "api2-original2": "API2・オリジナル2（音声込み）",
