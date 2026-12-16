@@ -92,6 +92,11 @@
       <div class="settings-item" data-action="speed">再生速度</div>
       <div class="settings-item" data-action="subtitles">字幕</div>
     </div>
+    <div class="settings-item" data-action="quality">
+  <span class="material-icons">high_quality</span>
+  <span>画質</span>
+  <span class="settings-value" id="quality-current">自動</span>
+</div>
 
     <!-- 再生速度サブメニュー -->
     <div id="speed-menu" class="settings-menu submenu" style="display:none">
@@ -106,6 +111,17 @@
       <div class="settings-item" data-speed="1.5">1.5x</div>
       <div class="settings-item" data-speed="2">2x</div>
     </div>
+
+    <div id="quality-menu" class="settings-menu" style="display:none;">
+  <div class="settings-item settings-back">
+    <span class="material-icons">arrow_back</span><span>戻る</span>
+  </div>
+  <div class="settings-item" data-quality="auto">自動</div>
+  <div class="settings-item" data-quality="1080p">1080p</div>
+  <div class="settings-item" data-quality="720p">720p</div>
+  <div class="settings-item" data-quality="480p">480p</div>
+  <div class="settings-item" data-quality="360p">360p</div>
+</div>
 
     <!-- 字幕サブメニュー -->
     <div id="subtitle-menu" class="settings-menu submenu" style="display:none">
