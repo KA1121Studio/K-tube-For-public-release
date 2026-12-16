@@ -111,8 +111,9 @@ let _apiListCache = null;
 // v5 は api1-original2 専用（/api/extract 形式）、v6 は api1-original1 専用（/api/stream 形式）
 const V5_BASE = "https://k-tube-api-v5.opik.net";
 const V6_BASE = "https://k-tube-api-v6.opik.net";
-// v5 は CORS 非対応のため自サーバーのプロキシ経由
-const V5_PROXY = "/api/opik-proxy/api/extract";
+// v5 を直接叩く（プロキシを外した検証用）。CORS 非対応なら V5_PROXY に戻す
+const V5_ENDPOINT = `${V5_BASE}/api/extract`;
+// const V5_PROXY = "/api/opik-proxy/api/extract"; // ← 戻すとき用に残しておく
 
 // 既存API（/video?v= 形式）用のリスト（API.json 由来）
 async function getLegacyApiList() {
@@ -244,12 +245,13 @@ async function fetchV6(videoId) {
   }
 }
 
-// ==================== v5 専用フェッチ（/api/extract に POST・プロキシ経由） ====================
+// ==================== v5 専用フェッチ（/api/extract に POST・プロキシ経由）一回プロキシ外す ====================
+
 async function fetchV5(videoId) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000); // extract は時間がかかる
   try {
-    const res = await fetch(V5_PROXY, {
+    const res = await fetch(V5_ENDPOINT, {        // ← V5_PROXY から変更
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}` }),
