@@ -32,6 +32,9 @@ const bufferSpinner = document.getElementById("buffer-spinner");
 const fullscreenBtn = document.getElementById("fullscreen-btn");
 const pipBtn        = document.getElementById("pip-btn");
 const downloadBtn   = document.getElementById("download-btn");
+// ★追加：画質メニュー関連
+const qualityMenu    = document.getElementById("quality-menu");
+const qualityCurrent = document.getElementById("quality-current");
 
 // ==================== ストリームURL変換 ====================
 function transformStreamUrl(url) {
@@ -64,6 +67,40 @@ function showModeToast(message) {
     toast.classList.remove("show");
     setTimeout(() => { if (toast.parentNode) toast.remove(); }, 400);
   }, 4000);
+}
+
+// ==================== 画質設定 ★追加 ====================
+const QUALITY_STORAGE_KEY = 'ktube_preferred_quality';
+let _preferredQuality = 'auto';
+try {
+  _preferredQuality = localStorage.getItem(QUALITY_STORAGE_KEY) || 'auto';
+} catch (e) {}
+let _lastUsedQuality = null;
+
+function getPreferredQuality() {
+  return _preferredQuality || 'auto';
+}
+function setPreferredQuality(q) {
+  _preferredQuality = q || 'auto';
+  try { localStorage.setItem(QUALITY_STORAGE_KEY, _preferredQuality); } catch (e) {}
+}
+
+// v6 の quality 文字列を "720p" 形式に揃える
+function normalizeQualityLabel(q) {
+  if (!q) return undefined;
+  const s = String(q).toLowerCase();
+  const m = s.match(/(\d{3,4})/);
+  return m ? `${m[1]}p` : undefined;
+}
+
+function updateQualityCurrentLabel() {
+  if (!qualityCurrent) return;
+  const pref = getPreferredQuality();
+  if (pref === 'auto') {
+    qualityCurrent.textContent = _lastUsedQuality ? `自動（${_lastUsedQuality}）` : '自動';
+  } else {
+    qualityCurrent.textContent = pref;
+  }
 }
 
 // ==================== フォールバック順序 ====================
@@ -168,7 +205,7 @@ function normalizeExtractResponse(data, baseUrl) {
         adaptiveFormats.push({
           url: v.url,
           type: `video/${v.format || 'webm'}`,
-          qualityLabel: v.quality,
+          qualityLabel: normalizeQualityLabel(v.quality), // ★変更：正規化
         });
       }
     }
@@ -246,7 +283,6 @@ async function fetchV6(videoId) {
 }
 
 // ==================== v5 専用フェッチ（/api/extract に POST・プロキシ経由）一回プロキシ外す ====================
-
 async function fetchV5(videoId) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000); // extract は時間がかかる
@@ -347,25 +383,50 @@ function syncVideoAudio() {
   });
 }
 
-// ==================== 高画質（video+audio分離）をセット ====================
+// ==================== 高画質（video+audio分離）をセット ★変更 ====================
 async function playSeparated(data) {
-  const videoFormat = data.adaptiveFormats?.find(f =>
-    (f.type?.includes("video/mp4") || f.type?.includes("video/webm")) &&
-    (f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080"))
-  ) || data.adaptiveFormats?.find(f => f.type?.includes("video/"));
+  const videoCandidates = (data.adaptiveFormats || []).filter(f =>
+    f.type?.includes("video/mp4") || f.type?.includes("video/webm")
+  );
+
+  const preferred = getPreferredQuality();
+  let videoFormat;
+
+  if (preferred && preferred !== 'auto') {
+    // 指定画質に一致するものを優先
+    videoFormat = videoCandidates.find(f => f.qualityLabel === preferred);
+    if (!videoFormat) {
+      console.warn(`[playwatch] 指定画質 ${preferred} が見つからないため自動選択にフォールバック`);
+    }
+  }
+
+  if (!videoFormat) {
+    // auto：720/1080 優先 → なければ最初の動画
+    videoFormat =
+      videoCandidates.find(f =>
+        f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080")
+      ) || videoCandidates[0];
+  }
+
   const audioFormat = data.adaptiveFormats?.find(f =>
     f.type?.includes("audio/mp4") || f.type?.includes("audio")
   );
   if (!videoFormat?.url) throw new Error("高画質ビデオストリームが見つかりません");
   if (!audioFormat?.url) throw new Error("音声ストリームが見つかりません");
+
   videoEl.src = transformStreamUrl(videoFormat.url);
   attachAudio(transformStreamUrl(audioFormat.url));
   syncVideoAudio();
+
   // video と audio の両方の準備完了を待つ（音声失敗も検知）
   await Promise.all([
     waitForMediaReady(videoEl, 10000),
     waitForMediaReady(audioEl, 10000),
   ]);
+
+  // 実際に選ばれた画質を記録・表示更新
+  _lastUsedQuality = videoFormat.qualityLabel || null;
+  updateQualityCurrentLabel();
 }
 
 // ==================== links 形式（muxed）の単体再生 ====================
@@ -590,6 +651,7 @@ settingsBtn.addEventListener('click', (e) => {
   settingsMenu.style.display = open ? 'none' : 'block';
   speedMenu.style.display = 'none';
   subtitleMenu.style.display = 'none';
+  if (qualityMenu) qualityMenu.style.display = 'none'; // ★追加
 });
 
 settingsMenu.addEventListener('click', (e) => {
@@ -602,6 +664,12 @@ settingsMenu.addEventListener('click', (e) => {
   } else if (action === 'subtitles') {
     settingsMenu.style.display = 'none';
     subtitleMenu.style.display = 'block';
+  } else if (action === 'quality') {          // ★追加
+    settingsMenu.style.display = 'none';
+    if (qualityMenu) {
+      qualityMenu.style.display = 'block';
+      renderQualityMenu();
+    }
   }
 });
 
@@ -609,6 +677,7 @@ document.querySelectorAll('.settings-back').forEach(back => {
   back.addEventListener('click', () => {
     speedMenu.style.display = 'none';
     subtitleMenu.style.display = 'none';
+    if (qualityMenu) qualityMenu.style.display = 'none'; // ★追加
     settingsMenu.style.display = 'block';
   });
 });
@@ -625,13 +694,36 @@ speedMenu.querySelectorAll('[data-speed]').forEach(item => {
   });
 });
 
+// ==================== 画質メニュー ★追加 ====================
+function renderQualityMenu() {
+  if (!qualityMenu) return;
+  const current = getPreferredQuality();
+  qualityMenu.querySelectorAll('[data-quality]').forEach(el => {
+    el.classList.toggle('selected', el.dataset.quality === current);
+  });
+}
+
+if (qualityMenu) {
+  qualityMenu.addEventListener('click', (e) => {
+    const item = e.target.closest('[data-quality]');
+    if (!item) return;
+    const q = item.dataset.quality;
+    setPreferredQuality(q);
+    updateQualityCurrentLabel();
+    qualityMenu.style.display = 'none';
+    showModeToast(`画質を「${q === 'auto' ? '自動' : q}」に設定しました（再読み込みで反映）`);
+  });
+}
+
 // クリック外で閉じる
 document.addEventListener('click', (e) => {
   if (!settingsBtn.contains(e.target) && !settingsMenu.contains(e.target) &&
-      !speedMenu.contains(e.target) && !subtitleMenu.contains(e.target)) {
+      !speedMenu.contains(e.target) && !subtitleMenu.contains(e.target) &&
+      !(qualityMenu && qualityMenu.contains(e.target))) {   // ★追加
     settingsMenu.style.display = 'none';
     speedMenu.style.display = 'none';
     subtitleMenu.style.display = 'none';
+    if (qualityMenu) qualityMenu.style.display = 'none';   // ★追加
   }
 });
 
@@ -786,6 +878,8 @@ function selectTranslation(langCode, langName) {
 }
 
 // ==================== エントリーポイント ====================
+updateQualityCurrentLabel(); // ★追加：初期表示更新
+
 if (!videoId) {
   showError("動画IDが指定されていません");
 } else {
