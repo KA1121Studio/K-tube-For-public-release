@@ -76,6 +76,8 @@ try {
   _preferredQuality = localStorage.getItem(QUALITY_STORAGE_KEY) || 'auto';
 } catch (e) {}
 let _lastUsedQuality = null;
+// ★追加：即時反映用に最後に取得したストリームデータを保持
+let _lastStreamData = null;
 
 function getPreferredQuality() {
   return _preferredQuality || 'auto';
@@ -385,6 +387,9 @@ function syncVideoAudio() {
 
 // ==================== 高画質（video+audio分離）をセット ★変更 ====================
 async function playSeparated(data) {
+  // ★追加：即時反映用に保持
+  _lastStreamData = data;
+
   const videoCandidates = (data.adaptiveFormats || []).filter(f =>
     f.type?.includes("video/mp4") || f.type?.includes("video/webm")
   );
@@ -703,6 +708,71 @@ function renderQualityMenu() {
   });
 }
 
+// ★追加：再生中の画質を即時切り替え
+async function applyQualityImmediately(quality) {
+  // ストリームデータがない（v6/v5 経由でない）場合は再読み込みで反映
+  if (!_lastStreamData || !_lastStreamData.adaptiveFormats?.length) {
+    showModeToast(`画質を「${quality === 'auto' ? '自動' : quality}」に設定しました（再読み込みで反映）`);
+    return;
+  }
+
+  const videoCandidates = (_lastStreamData.adaptiveFormats || []).filter(f =>
+    f.type?.includes("video/mp4") || f.type?.includes("video/webm")
+  );
+  let videoFormat;
+  if (quality && quality !== 'auto') {
+    videoFormat = videoCandidates.find(f => f.qualityLabel === quality);
+    if (!videoFormat) {
+      showModeToast(`この動画には ${quality} がありません`);
+      return;
+    }
+  } else {
+    videoFormat =
+      videoCandidates.find(f =>
+        f.qualityLabel?.includes("720") || f.qualityLabel?.includes("1080")
+      ) || videoCandidates[0];
+  }
+  if (!videoFormat?.url) {
+    showModeToast('画質の切り替えに失敗しました');
+    return;
+  }
+
+  // 現在の再生状態を保存
+  const currentTime = videoEl.currentTime || 0;
+  const wasPlaying = !videoEl.paused && !videoEl.ended;
+  const currentRate = videoEl.playbackRate;
+  const currentVolume = videoEl.volume;
+  const currentMuted = videoEl.muted;
+
+  // 差し替え
+  videoEl.src = transformStreamUrl(videoFormat.url);
+  syncVideoAudio();
+
+  // メタデータ確定後に位置・速度・音量を復元して再生再開
+  const restore = () => {
+    try {
+      if (isFinite(currentTime) && currentTime > 0) videoEl.currentTime = currentTime;
+      videoEl.playbackRate = currentRate;
+      videoEl.volume = currentVolume;
+      videoEl.muted = currentMuted;
+      if (audioEl) {
+        audioEl.currentTime = currentTime;
+        audioEl.playbackRate = currentRate;
+        audioEl.volume = currentVolume;
+        audioEl.muted = currentMuted;
+      }
+      if (wasPlaying) videoEl.play().catch(() => {});
+    } catch (e) {}
+  };
+
+  videoEl.addEventListener('loadedmetadata', restore, { once: true });
+
+  // 画質表示更新
+  _lastUsedQuality = videoFormat.qualityLabel || null;
+  updateQualityCurrentLabel();
+  showModeToast(`画質を「${_lastUsedQuality || quality}」に切り替えました`);
+}
+
 if (qualityMenu) {
   qualityMenu.addEventListener('click', (e) => {
     const item = e.target.closest('[data-quality]');
@@ -711,7 +781,8 @@ if (qualityMenu) {
     setPreferredQuality(q);
     updateQualityCurrentLabel();
     qualityMenu.style.display = 'none';
-    showModeToast(`画質を「${q === 'auto' ? '自動' : q}」に設定しました（再読み込みで反映）`);
+    // ★変更：即時反映
+    applyQualityImmediately(q);
   });
 }
 
