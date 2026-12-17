@@ -227,32 +227,30 @@ function normalizeExtractResponse(data, baseUrl) {
     const adaptiveFormats = [];
     const seen = new Set();
 
-    if (data.best.videoUrl) {
-      adaptiveFormats.push({
-        url: data.best.videoUrl,
-        type: 'video/webm',
-        // 実際の解像度不明のため qualityLabel は付けない（playSeparated の優先度に影響させない）
-      });
-      seen.add(data.best.videoUrl);
-    }
-    if (data.best.audioUrl) {
-      adaptiveFormats.push({
-        url: data.best.audioUrl,
-        type: 'audio/mp4',
-      });
-      seen.add(data.best.audioUrl);
-    }
-
+    // ★修正：videos[] を先に処理（qualityLabel 付きで登録）
+    // best.videoUrl が videos[] の 1080p と同じ URL の場合、先に seen に入れると
+    // videos[] 側が重複スキップされて 1080p が消えるのを防ぐ
     for (const v of (data.videos || [])) {
       if (v?.url && !seen.has(v.url)) {
         seen.add(v.url);
         adaptiveFormats.push({
           url: v.url,
           type: `video/${v.format || 'webm'}`,
-          qualityLabel: normalizeQualityLabel(v.quality), // ★変更：正規化
+          qualityLabel: normalizeQualityLabel(v.quality),
         });
       }
     }
+
+    // ★修正：best.videoUrl が videos[] に含まれていなければ追加（qualityLabel なし）
+    if (data.best.videoUrl && !seen.has(data.best.videoUrl)) {
+      adaptiveFormats.push({
+        url: data.best.videoUrl,
+        type: 'video/webm',
+      });
+      seen.add(data.best.videoUrl);
+    }
+
+    // audios[] を先に処理
     for (const a of (data.audios || [])) {
       if (a?.url && !seen.has(a.url)) {
         seen.add(a.url);
@@ -261,6 +259,15 @@ function normalizeExtractResponse(data, baseUrl) {
           type: `audio/${a.format || 'mp4'}`,
         });
       }
+    }
+
+    // best.audioUrl が audios[] に含まれていなければ追加
+    if (data.best.audioUrl && !seen.has(data.best.audioUrl)) {
+      adaptiveFormats.push({
+        url: data.best.audioUrl,
+        type: 'audio/mp4',
+      });
+      seen.add(data.best.audioUrl);
     }
 
     return {
@@ -480,8 +487,14 @@ async function playSeparated(data) {
   updateQualityCurrentLabel();
 }
 
-// ==================== links 形式（muxed）の単体再生 ====================
+// ==================== links 形式（muxed）の単体再生 ★変更 ====================
 async function playSingleStream(data) {
+  // ★追加：即時反映用に保持
+  _lastStreamData = data;
+  // ★追加：利用可能な画質一覧を抽出してメニュー再構築
+  _availableQualities = extractAvailableQualities(data);
+  rebuildQualityMenu();
+
   const videoFormat =
     data.formatStreams?.[0] ||
     data.adaptiveFormats?.find(f => f.type?.includes('video'));
@@ -489,6 +502,10 @@ async function playSingleStream(data) {
   detachAudio();
   videoEl.src = transformStreamUrl(videoFormat.url);
   await waitForMediaReady(videoEl, 10000);
+
+  // ★追加：選ばれた画質を記録
+  _lastUsedQuality = videoFormat.qualityLabel || null;
+  updateQualityCurrentLabel();
 }
 
 // ==================== 単一モード読み込み ====================
