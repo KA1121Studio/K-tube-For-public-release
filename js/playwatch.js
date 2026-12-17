@@ -78,6 +78,8 @@ try {
 let _lastUsedQuality = null;
 // ★追加：即時反映用に最後に取得したストリームデータを保持
 let _lastStreamData = null;
+// ★追加：API から取得した利用可能な画質ラベルの一覧
+let _availableQualities = [];
 
 function getPreferredQuality() {
   return _preferredQuality || 'auto';
@@ -103,6 +105,46 @@ function updateQualityCurrentLabel() {
   } else {
     qualityCurrent.textContent = pref;
   }
+}
+
+// ★追加：adaptiveFormats から利用可能な画質ラベルを抽出（重複除去・降順）
+function extractAvailableQualities(data) {
+  const set = new Set();
+  for (const f of (data?.adaptiveFormats || [])) {
+    if (!f.type?.includes('video/')) continue;
+    if (f.qualityLabel) set.add(f.qualityLabel);
+  }
+  return [...set].sort((a, b) => {
+    const na = parseInt(a, 10) || 0;
+    const nb = parseInt(b, 10) || 0;
+    return nb - na;
+  });
+}
+
+// ★追加：画質メニューを動的に再構築
+function rebuildQualityMenu() {
+  if (!qualityMenu) return;
+
+  // 既存の動的項目を削除（data-quality を持つものだけ）
+  qualityMenu.querySelectorAll('[data-quality]').forEach(el => el.remove());
+
+  // 「自動」は常に先頭
+  const autoItem = document.createElement('div');
+  autoItem.className = 'settings-item';
+  autoItem.dataset.quality = 'auto';
+  autoItem.textContent = '自動';
+  qualityMenu.appendChild(autoItem);
+
+  // API から取得した画質を並べる
+  for (const q of _availableQualities) {
+    const div = document.createElement('div');
+    div.className = 'settings-item';
+    div.dataset.quality = q;
+    div.textContent = q;
+    qualityMenu.appendChild(div);
+  }
+
+  renderQualityMenu();
 }
 
 // ==================== フォールバック順序 ====================
@@ -389,6 +431,10 @@ function syncVideoAudio() {
 async function playSeparated(data) {
   // ★追加：即時反映用に保持
   _lastStreamData = data;
+
+  // ★追加：利用可能な画質一覧を抽出してメニュー再構築
+  _availableQualities = extractAvailableQualities(data);
+  rebuildQualityMenu();
 
   const videoCandidates = (data.adaptiveFormats || []).filter(f =>
     f.type?.includes("video/mp4") || f.type?.includes("video/webm")
@@ -703,8 +749,11 @@ speedMenu.querySelectorAll('[data-speed]').forEach(item => {
 function renderQualityMenu() {
   if (!qualityMenu) return;
   const current = getPreferredQuality();
+  // ★変更：指定画質が一覧に無ければ auto を selected にフォールバック
+  const exists = current === 'auto' || _availableQualities.includes(current);
+  const effective = exists ? current : 'auto';
   qualityMenu.querySelectorAll('[data-quality]').forEach(el => {
-    el.classList.toggle('selected', el.dataset.quality === current);
+    el.classList.toggle('selected', el.dataset.quality === effective);
   });
 }
 
